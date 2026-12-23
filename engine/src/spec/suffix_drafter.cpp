@@ -1853,28 +1853,6 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
     }
 }
 
-SuffixDrafter::~SuffixDrafter() = default;
-SuffixDrafter::SuffixDrafter(SuffixDrafter&&) noexcept = default;
-SuffixDrafter& SuffixDrafter::operator=(SuffixDrafter&&) noexcept = default;
-
-void SuffixDrafter::set_shadow_codec(ShadowCodec codec) {
-    if (!shadow_) shadow_ = std::make_unique<ShadowState>();
-    shadow_->codec = codec;
-}
-
-void SuffixDrafter::set_prompt_len(size_t prompt_len) {
-    if (!shadow_) shadow_ = std::make_unique<ShadowState>();
-    shadow_->prompt_len = prompt_len;
-    if (shadow_->cue_scanned < prompt_len) shadow_->cue_scanned = prompt_len;
-    shadow_->prompt_tail_checked = false;
-}
-
-void SuffixDrafter::observe(int proposed, int accepted) {
-    if (!shadow_ || proposed <= 0) return;
-    if (last_source_ == 3) shadow_->json_silence.observe(proposed, accepted);
-    else if (last_source_ == 4) shadow_->diff_silence.observe(proposed, accepted);
-}
-
 void SuffixDrafter::reset() {
     hist_.clear();
     if (!table_.empty()) {

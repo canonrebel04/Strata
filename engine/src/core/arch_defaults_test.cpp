@@ -545,6 +545,7 @@ int main() {
 #if !defined(_WIN32)
     {   // apply: nothing set -> STRATA_PF_FUSED=1 on the class, =0 (the way back) and =1 as the user set them are kept, other devices get nothing
         unset("STRATA_PF_FUSED");
+        put("STRATA_GFX12_DEFAULTS", "0");   // gfx12 has its own matrix-core table (gfx12_extra_test); this block tests iGPU only
         apply_arch_defaults("gfx1030", false);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // unconfigured discrete (discrete RDNA3 is tested in gfx11_extra_test)
         apply_arch_defaults("gfx1103", false);
@@ -562,6 +563,7 @@ int main() {
         apply_arch_defaults("gfx1150", true);
         CHECK(std::getenv("STRATA_PF_FUSED") != nullptr && std::string(std::getenv("STRATA_PF_FUSED")) == "1");
         unset("STRATA_PF_FUSED");
+        unset("STRATA_GFX12_DEFAULTS");
         for (const char* k : {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"}) unset(k);
     }
 #endif
