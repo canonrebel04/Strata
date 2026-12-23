@@ -3198,6 +3198,9 @@ __device__ __forceinline__ float ar_fast_div_ftz(float a, float b) {
 }
 
 template <bool FAST_MATH = false>
+__device__ __forceinline__ int32_t topk_256x8_vals(float (&values)[8], int32_t* __restrict__ ids, float* __restrict__ weights);
+
+template <bool FAST_MATH = false>
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -3208,9 +3211,10 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
         float v = logits[lane + i * 32];
         values[i] = __isnanf(v) ? -3.402823466e+38f : (FAST_MATH ? ar_fast_ftz(v) : v);
     }
-    return topk_256x8_vals(values, ids, weights);
+    return topk_256x8_vals<FAST_MATH>(values, ids, weights);
 }
 // topk_256x8_warp's selection and weights on the lane's 8 logits (values[i] = logit lane + 32 i, NaN as -FLT_MAX)
+template <bool FAST_MATH>
 __device__ __forceinline__ int32_t topk_256x8_vals(float (&values)[8], int32_t* __restrict__ ids, float* __restrict__ weights) {
     const int lane = threadIdx.x;
     float sel_logit = -3.402823466e+38f;
@@ -3414,7 +3418,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* logits,
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
     const float w_raw = (lane < 8)
-        ? (FAST_MATH ? __expf(ar_fast_sub_ftz(sel_logit, top0_logit)) : expf(sel_logit - top0_logit))
+        ? __expf(ar_fast_sub_ftz(sel_logit, top0_logit))
         : 0.0f;
     float selected_sum = w_raw;
 #pragma unroll
@@ -3422,7 +3426,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* logits,
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
-        weights[lane] = FAST_MATH ? ar_fast_div_ftz(w_raw, selected_sum) : (w_raw / selected_sum);
+        weights[lane] = ar_fast_div_ftz(w_raw, selected_sum);
     }
     return sel_eid;
 }
@@ -5063,6 +5067,16 @@ static bool hip_wave32_route_plan() {
     return warp == 32;
 }
 #endif
+static int plan_gcap(int n_entries, int k) {
+#if STRATA_VERIFY_MAX_T > 16
+    static const int env = [] { const char* v = std::getenv("STRATA_PLAN_GCAP"); return v ? std::max(0, std::atoi(v)) : 4; }();
+    return n_entries > 16 * k ? env : 0;
+#else
+    (void) n_entries; (void) k;
+    return 0;
+#endif
+}
+
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,

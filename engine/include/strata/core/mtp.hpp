@@ -24,6 +24,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"

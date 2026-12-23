@@ -1558,7 +1558,7 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
                         a[r][e] = row < G ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
-                        mx[rh] = fmaxf(mx[rh], a[r][e]);
+                        mx[r & 1] = fmaxf(mx[r & 1], a[r][e]);
                     }
                 }
                 float up[RH];
@@ -1643,14 +1643,34 @@ __global__ void __launch_bounds__(THREADS, G <= 8 ? 4 : 3) prompt_attn_i8v3_kern
         };
         if constexpr (RH == 1) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {   // column 2 * tig is dim 16 * tig + j, column 2 * tig + 1 dim 16 * tig + 8 + j
-        const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-        attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
-        attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
-        if constexpr (!HALF_G) {
-            if (gid + 8 < G) {
-                attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
-                attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+            for (int j = 0; j < 8; ++j) {
+                const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+                gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d0]);
+                gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d1]);
+            }
+        } else {
+#pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+                gate_o16[o_base + (size_t) gid * HD + d0] = sig_h(acc[j][0] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d0]);
+                gate_o16[o_base + (size_t) gid * HD + d1] = sig_h(acc[j][1] * i0, gate_qf[qf_base + (size_t) gid * (2 * HD) + HD + d1]);
+                if (gid + 8 < G) {
+                    gate_o16[o_base + (size_t) (gid + 8) * HD + d0] = sig_h(acc[j][2] * i1, gate_qf[qf_base + (size_t) (gid + 8) * (2 * HD) + HD + d0]);
+                    gate_o16[o_base + (size_t) (gid + 8) * HD + d1] = sig_h(acc[j][3] * i1, gate_qf[qf_base + (size_t) (gid + 8) * (2 * HD) + HD + d1]);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+            attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
+            attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
+            if constexpr (RH == 2) {
+                if (gid + 8 < G) {
+                    attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                    attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+                }
             }
         }
     }
@@ -2007,6 +2027,7 @@ __global__ void __launch_bounds__(THREADS, 3) staged_attention(const float* __re
 
 
 #endif
+template <bool GATED = false>
 bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
                  const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
@@ -7320,7 +7341,6 @@ bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream, bool* out_bf16) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&

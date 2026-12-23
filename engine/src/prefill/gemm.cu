@@ -6,6 +6,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #if defined(STRATA_HALO_Q4_BUILD)
 #include "strata/core/halo_q4.hpp"
@@ -102,6 +103,32 @@
 #endif
 
 namespace strata::prefill {
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+// STRATA_PF_F16ACC=1 on the measured configuration only (sm_86 card, q4_lite build, q4_opt_enabled); per device, said once per process.
+// Unset or 0: false, and the default path runs as before.  Set elsewhere: false, with one line saying why.
+static bool f16acc_on() {
+    static const bool asked = [] { const char* v = std::getenv("STRATA_PF_F16ACC"); return v != nullptr && v[0] == '1'; }();
+    if (!asked) return false;
+    static int per[64];   // 0 unknown, 1 on, 2 off
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (per[dev] == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();   // only this call's error
+            major = minor = 0;
+        }
+        const bool ok = major == 8 && minor == 6 && strata::core::q4_opt_enabled();
+        per[dev] = ok ? 1 : 2;
+        std::fprintf(stderr, ok ? "strata prefill: device %d: STRATA_PF_F16ACC=1 - the dense prompt GEMMs accumulate in FP16 (faster, NOT bit-identical "
+                                  "to the default; quality numbers in the PR)\n"
+                                : "strata prefill: device %d: STRATA_PF_F16ACC=1 ignored - it is measured only on sm_86 with the Qwen4 path on\n",
+                     dev);
+    }
+    return per[dev] == 1;
+}
+#endif
 namespace {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 // Per-row symmetric FP16 -> INT8 quantization + in-place INT32 -> FP32 rescale for STRATA_PF_GEMM_W8A8=1.

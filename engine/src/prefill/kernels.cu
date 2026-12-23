@@ -2930,6 +2930,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     int64_t k = 0, t_last = 0;
     for (int64_t t0 = 0; t0 < T; t0 += GSB, ++k) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        const int b = (int) (k & 1);
         if (hist) conv_prep<3><<<dim3((unsigned)nch,HK),256,kTcPrepSmem,s>>>(
             hist,qkv,weights,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,t0,T);
         else if (fqk != nullptr) {
@@ -5025,7 +5026,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               const float* __restrict__ w, float* __restrict__ mixed,
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
-                                                              int64_t T, int swz, bool pf) {
+                                                              int64_t T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (SWZ == 0 || __CUDA_ARCH__ == 860) {
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");

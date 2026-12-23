@@ -190,6 +190,20 @@ __global__ void kv_append_q8_group_kernel(KvAppendQ8Groups groups, const int32_t
 #endif
     );
 }
+
+__global__ void kv_append_q8_groups_kernel(KvQ8Groups gr, int max_tok, int step_stride, int cur_stride, int kv_heads,
+                                           int head_dim, int page_size STRATA_KVF8_PARAM(fp8)) {
+    const int z = blockIdx.z >> 1, gi = z / max_tok, j = z - gi * max_tok;
+    if (j >= gr.ntok[gi]) return;
+    kv_append_q8_body(gr.k_q[gi], gr.v_q[gi], gr.k_scale[gi], gr.v_scale[gi], gr.table[gi],
+                      gr.step[gi] + (size_t) j * step_stride, gr.kcur[gi] + (size_t) j * cur_stride,
+                      gr.vcur[gi] + (size_t) j * cur_stride, kv_heads, head_dim, page_size, gr.host[gi],
+                      (blockIdx.z & 1) == 1
+#if defined(STRATA_KV_FP8)
+                      , fp8
+#endif
+    );
+}
 #endif  // __HIPCC__
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather

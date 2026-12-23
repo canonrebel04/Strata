@@ -1,6 +1,7 @@
 #include <string>
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/sm75_series.hpp"

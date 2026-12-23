@@ -7239,7 +7239,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
     const int32_t* STRATA_PDL_RESTRICT cold_idx = cold_idx_;
     using F = Fmt<TD>;
-    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14 || TD == 21)));
+    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14 || TD == 20 || TD == 21 || TD == 23)),
+                  "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
 #if STRATA_IQ_W32

@@ -30,6 +30,7 @@
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
+#include "w2_3090.cuh"
 #include "strata/kernels/q8_tc_exact_v2_contract.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include <atomic>

@@ -1237,12 +1237,12 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_indirect_pre75_kerne
 }
 
 // Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VC_ = 4>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
     const float* q, QsaAttnPoolsRows rows, const int32_t* ids,
     const int32_t* step, int n_kv_heads, int page_size, float scale, float* part_acc,
     float* part_m, float* part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, VC_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -2938,6 +2938,22 @@ bool attn_pf_on() {   // per device: a layer split can mix cards
     }();
     return env && attn_pf_dev();
 }
+// STRATA_ATTN_PF mode (1/2/3) the sm_86 q4_lite build selects among; 0 off. STRATA_ATTN_PF=0 keeps the base
+// kernel, 1/2/3 the three PF forms (NC/VC pairs). Default 1 in the q4_lite build.
+int attn_pf_mode() {   // 0 off the CUDA sm_86 devices (per device: a layer split can mix cards)
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_ATTN_PF");
+        if (v == nullptr) return strata::core::q4_opt_enabled() ? 1 : 0;
+        const int x = std::atoi(v);
+        return x >= 1 && x <= 3 ? x : 0;
+    }();
+    if (m == 0) return 0;
+    return attn_pf_dev() ? m : 0;
+#endif
+}
 // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
 // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT or STRATA_QSA_ATTN_BATCH64=1.
 bool pre75_slots_on() {
@@ -2951,6 +2967,18 @@ bool pre75_slots_on() {
         return strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch();
     }();
     return on;
+}
+// cuda (batch c4/c8): the batch window's rows in one pre75 launch (attn_chunk_rows_pre75_kernel, each block the body of
+// its row's own launch, in the STRATA_ATTN_PF form it takes: bitwise, batch_rows_parity) by default where the PF forms
+// run (sm_86, the Qwen4 build); STRATA_BATCH_ATTN_ROWS_PRE75=0 keeps a launch per row, =1 takes it elsewhere too.
+bool pre75_rows_default() {
+    static const int env = [] { const char* v = std::getenv("STRATA_BATCH_ATTN_ROWS_PRE75"); return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1); }();
+    if (env >= 0) return env == 1;
+#if defined(__HIPCC__)
+    return false;
+#else
+    return attn_pf_mode() != 0;
+#endif
 }
 #endif
 

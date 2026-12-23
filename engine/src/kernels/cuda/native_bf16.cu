@@ -2269,6 +2269,54 @@ bool bf16_gemv_pair_r97(const float* x, int64_t ldx,
 #endif
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && STRATA_VERIFY_MAX_T > 16
+// cuda (wide64): `groups` 16-row calls of bf16_gemv_fp32_mmvf_multi as ONE launch (blockIdx.y the group of 16 rows), the
+// kernel a 16-row call takes: the rows kernel (STRATA_MMVF_ROWS16, n_out >= 64, its output rows a block) or the multi
+// kernel's 16-row instance.  Every output of both is its own chain (pairs, two ordered FMAs, the same warp and block sums),
+// whatever the rows beside it: bitwise the 16-row calls (mmvf_cg_wide_parity).  false: not this build's 16-row path
+// (STRATA_MMVF_ROWS=1 or STRATA_TSUM=1 opt-ins), the caller keeps its pieces.
+template <int B>
+static void mmvf_cg16_launch(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out,
+                             int groups, cudaStream_t st) {
+    const unsigned gy = (unsigned) groups;
+    if (n_out >= 64 && mmvf_rows16_on()) {   // launch_rows<B>, the n_tok > 8 branch
+        static const int rpb = [] { const char* v = std::getenv("STRATA_MMVF_ROWS16_RPB"); const int r = v ? std::atoi(v) : 0; return r == 1 || r == 2 || r == 4 ? r : 0; }();
+        const int r = rpb != 0 ? rpb : (n_out <= 1024 ? 2 : 4);
+        if (r == 1) bf16_f32_mmvf_rows_kernel<B, 16, 1, false, false, true><<<dim3((unsigned) n_out, gy), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, 16);
+        else if (r == 2) bf16_f32_mmvf_rows_kernel<B, 16, 2, false, false, true><<<dim3((unsigned) ((n_out + 1) / 2), gy), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, 16);
+        else bf16_f32_mmvf_rows_kernel<B, 16, 4, false, false, true><<<dim3((unsigned) ((n_out + 3) / 4), gy), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, 16);
+        return;
+    }
+    launch_pdl(bf16_f32_mmvf_multi_kernel<B, 16, true, true>, dim3((unsigned) n_out, gy), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, 16, mmvf_fast());
+}
+static bool mmvf_cg16(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
+                      int groups, cudaStream_t st) {
+    static const bool on = [] {
+        const char* c = std::getenv("STRATA_MMVF_CG");
+        const char* r = std::getenv("STRATA_MMVF_ROWS");
+        const char* t = std::getenv("STRATA_TSUM");
+        return !(c && c[0] == '0') && !(r && r[0] == '1') && !(t && t[0] == '1');
+    }();
+    if (!on || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr || w == nullptr || y == nullptr ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        return false;
+    const int ni = (int) n_in, no = (int) n_out;
+    switch (mmvf_block_size(n_in)) {
+        case 32: mmvf_cg16_launch<32>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        case 64: mmvf_cg16_launch<64>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        case 96: mmvf_cg16_launch<96>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        case 128: mmvf_cg16_launch<128>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        case 160: mmvf_cg16_launch<160>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        case 192: mmvf_cg16_launch<192>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        case 224: mmvf_cg16_launch<224>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+        default: mmvf_cg16_launch<256>(x, ldx, w, y, ldy, ni, no, groups, st); break;
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess) throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi cg16: ") + cudaGetErrorString(result));
+    return true;
+}
+#endif
+
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }

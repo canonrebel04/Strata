@@ -22,6 +22,7 @@
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/program/batch_window_planner.hpp"
 
