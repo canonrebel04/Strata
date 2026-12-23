@@ -453,7 +453,7 @@ class LaunchPlan(unittest.TestCase):
     def test_q8_kv_and_a_96gb_card(self):
         out = N.launch_plan("Compact", [{**card(0, 96, "12.0"), "name": "NVIDIA RTX PRO 6000 Blackwell"}], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
-        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--dmtp5", "/m/D.strata"])
+        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--dmtp5", "/m/D.strata", "--kv", "q8_0"])
         self.assertNotIn("--kv", a)                                     # ncx has no KV flag: it plans the KV itself
         self.assertEqual(out["tier"], "vram")
 

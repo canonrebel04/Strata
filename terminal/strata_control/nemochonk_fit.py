@@ -162,7 +162,7 @@ def engine_flags(model_path=None, kind: str | None = None) -> dict:
     return ENGINE_FLAGS_BY_KIND[k]
 
 
-def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None) -> list[str]:
+def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, dmtp5_path=None, peer_device=None, vram_gib=None, vram_gib1=None, ram_gib=None, cpu_experts=None, kv: str | None = None) -> list[str]:
     """The arguments of a pack start (PACK_ENGINE_FLAGS), in this order; each optional one only when it is given."""
     f = PACK_ENGINE_FLAGS
     a = [f["ctx"], str(int(ctx))]
@@ -182,6 +182,8 @@ def pack_args(ctx: int, *, vision_path=None, vision_device: str | None = None, d
         a += [f["ram_gib"], f"{float(ram_gib):g}"]
     if cpu_experts:
         a += [f["cpu_experts"], str(int(cpu_experts))]
+    if kv in ("q8_0", "q4_0"):
+        a += ["--kv", str(kv)]
     return a
 
 
@@ -693,7 +695,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     cap1 = F.vram_cap_gib(peer_gib, vram_reserve_mib) if peer is not None and peer_gib > 0 else None
     ram_arg = ram_budget_gib or (p["ram_budget_gib"] if cards and not unified else None)
     args = pack_args(p["ctx"], vision_path=vision_path if show_vision else None, vision_device=p["vision_device"] if show_vision else None, dmtp5_path=dmtp5_path if use_dmtp5 else None,
-                     peer_device=peer, vram_gib=vram_budget_gib, cpu_experts=cpu_threads)
+                     peer_device=peer, vram_gib=vram_budget_gib, cpu_experts=cpu_threads,
+                     kv=str(p.get("kv") or "bf16"))
     # the run config carries no RAM figure of its own: serve makes `--ram-gib` (and the person's `--vram-gib`) at EVERY start from the RAM that is free then (serve/nemochonk_kind.memory_args); these are the
     # flags a start on this PC would add now (the plan and `strata launch --plan` show them)
     memory_args = [x for pair in ((f["vram_gib"], f"{cap:g}") if cap and not vram_budget_gib else (), (f["vram_gib1"], f"{cap1:g}") if cap1 else (), (f["ram_gib"], f"{float(ram_arg):g}") if ram_arg is not None else ()) for x in pair]
