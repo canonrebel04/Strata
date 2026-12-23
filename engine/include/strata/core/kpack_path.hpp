@@ -14,6 +14,7 @@
 #include <vector>
 #if defined(__APPLE__)
 #include <climits>
+#include <cstdint>
 #include <mach-o/dyld.h>
 #endif
 #if !defined(_WIN32)

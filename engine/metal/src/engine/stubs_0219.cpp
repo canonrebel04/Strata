@@ -56,16 +56,8 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int
     return false;
 }
 
-// The shared verifier tries these CUDA batch kernels before its per-slot path.
-// Metal has its own window implementation. Decline the grouped launches.
-bool gdn_conv_l2_groups(const GdnConvGroups&, const float*, const float*, float*, int, int, float, bool, void*) {
-    return false;
-}
-bool kv_append_q8_groups(const KvQ8Groups&, int, int, const QsaShapes&, void*) {
-    return false;
-}
-bool native_qsa_indexer_append_slots(const QsaIndexerSlots&, int, const float*, float, const QsaShapes&,
-                                     const RopeScaling&, void*) {
+bool qsa_block_scores_slot_groups(const operations::SelectorOp&, const QsaScoreGroups&, const float*, const int32_t*, int64_t,
+                                  const QsaShapes&, float*, void*) {
     return false;
 }
 
