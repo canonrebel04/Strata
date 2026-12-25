@@ -477,6 +477,118 @@ bool Pack::open(const std::string& p, std::string& err) {
     return true;
 }
 
+static float fp16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x03FFu;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) {
+            bits = s;
+        } else {
+            e = 1;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static uint16_t f32_to_fp16(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+static void q5k_to_q8_0_blocks(const uint8_t* src, uint8_t* dst, uint64_t n_super) {
+    auto get_scale_min_k4 = [](int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+        if (j < 4) {
+            d = q[j] & 63;
+            m = q[j + 4] & 63;
+        } else {
+            d = (uint8_t)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+            m = (uint8_t)((q[j + 4] >> 4)  | ((q[j]     >> 6) << 4));
+        }
+    };
+    auto convert_range = [&](uint64_t b0, uint64_t b1) {
+        float tmp[32];
+        for (uint64_t b = b0; b < b1; ++b) {
+            const uint8_t* blk = src + b * 176ull;
+            const float d    = fp16_to_f32(rd16(blk + 0));
+            const float dmin = fp16_to_f32(rd16(blk + 2));
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qh     = blk + 16;
+            const uint8_t* qs     = blk + 48;
+            uint8_t* out_blk = dst + b * (8ull * 34ull);
+            for (int pair = 0; pair < 4; ++pair) {
+                const uint8_t* ql = qs + pair * 32;
+                const int j0 = pair * 2;
+                const int j1 = pair * 2 + 1;
+                uint8_t sc0, m0, sc1, m1;
+                get_scale_min_k4(j0, scales, sc0, m0);
+                get_scale_min_k4(j1, scales, sc1, m1);
+                const float d0 = d * (float)sc0, min0 = dmin * (float)m0;
+                const float d1 = d * (float)sc1, min1 = dmin * (float)m1;
+                const uint8_t u0 = (uint8_t)(1u << j0);
+                const uint8_t u1 = (uint8_t)(1u << j1);
+                auto emit_q8 = [&](int sub, float scale, float minv, bool hi_nib, uint8_t mask) {
+                    float amax = 0.0f;
+                    for (int l = 0; l < 32; ++l) {
+                        int q = (hi_nib ? (ql[l] >> 4) : (ql[l] & 0x0F)) + ((qh[l] & mask) ? 16 : 0);
+                        float v = scale * (float)q - minv;
+                        tmp[l] = v;
+                        float av = std::fabs(v);
+                        if (av > amax) amax = av;
+                    }
+                    float qd = amax / 127.0f;
+                    float id = (qd > 0.0f) ? (1.0f / qd) : 0.0f;
+                    uint8_t* ob = out_blk + (size_t)sub * 34u;
+                    uint16_t dh = f32_to_fp16(qd);
+                    std::memcpy(ob, &dh, 2);
+                    int8_t* oq = reinterpret_cast<int8_t*>(ob + 2);
+                    for (int l = 0; l < 32; ++l) {
+                        int iv = (int)std::lrintf(tmp[l] * id);
+                        if (iv > 127) iv = 127;
+                        else if (iv < -127) iv = -127;
+                        oq[l] = (int8_t)iv;
+                    }
+                };
+                emit_q8(j0, d0, min0, false, u0);
+                emit_q8(j1, d1, min1, true,  u1);
+            }
+        }
+    };
+    const unsigned nt = (n_super >= 4096) ? std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())) : 1u;
+    if (nt <= 1) {
+        convert_range(0, n_super);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(nt);
+    for (unsigned t = 0; t < nt; ++t) {
+        uint64_t b0 = (n_super * t) / nt;
+        uint64_t b1 = (n_super * (t + 1)) / nt;
+        workers.emplace_back(convert_range, b0, b1);
+    }
+    for (auto& w : workers) w.join();
+}
+
 static int gguf_type_to_ncx_code(uint32_t gt) {
     switch (gt) {
         case 0:  return C_F32;
@@ -597,11 +709,21 @@ bool Pack::open_gguf(std::string& err) {
     const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
     for (auto& t : raws) {
         t.off = data_start + t.rel_off;
-        if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
         uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
         uint64_t rows = 1;
         for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
-        t.bytes = matrix_bytes(t.code, rows, cols);
+        if (t.code != 0) {
+            t.bytes = matrix_bytes(t.code, rows, cols);
+        } else if (t.gtype == 1) {
+            // GGUF F16: transcoded on load (e.g. hc_*_mix -> F32 diag)
+            t.bytes = rows * cols * 2ull;
+        } else if (t.gtype == 13 && ((rows * cols) % 256ull) == 0) {
+            // GGUF Q5_K: transcoded losslessly to Q8_0 on load (e.g. token_embd / output)
+            t.bytes = ((rows * cols) / 256ull) * 176ull;
+        } else {
+            err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name;
+            return false;
+        }
         if (t.off + t.bytes > size) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
     }
 
@@ -611,6 +733,48 @@ bool Pack::open_gguf(std::string& err) {
     };
     auto add_alias = [&](const std::string& dst_name, const RawT* r) {
         if (!r) return;
+        std::vector<int64_t> shp;
+        if (r->dims.size() >= 2) shp = {(int64_t)r->dims[1], (int64_t)r->dims[0]};
+        else if (r->dims.size() == 1) shp = {(int64_t)r->dims[0]};
+        if (r->code == 0 && r->gtype == 13) {
+            uint64_t n = 1;
+            for (auto d : r->dims) n *= d;
+            const uint64_t n_super = n / 256ull;
+            std::vector<uint8_t> buf((size_t)(n_super * 8ull * 34ull));
+            q5k_to_q8_0_blocks(map + r->off, buf.data(), n_super);
+            Tensor t;
+            t.name = dst_name;
+            t.code = C_Q8_0;
+            t.fmt = ncx_code_name(C_Q8_0);
+            t.shape = std::move(shp);
+            t.bytes = buf.size();
+            t.fwht = false;
+            t.synth_idx = (int)synth_bufs.size();
+            synth_bufs.push_back(std::move(buf));
+            index[t.name] = (int)tensors.size();
+            tensors.push_back(std::move(t));
+            return;
+        }
+        if (r->code == 0 && r->gtype == 1) {
+            uint64_t n = 1;
+            for (auto d : r->dims) n *= d;
+            std::vector<uint8_t> buf((size_t)(n * 4ull));
+            float* dst = reinterpret_cast<float*>(buf.data());
+            const uint8_t* src = map + r->off;
+            for (uint64_t i = 0; i < n; ++i) dst[i] = fp16_to_f32(rd16(src + i * 2ull));
+            Tensor t;
+            t.name = dst_name;
+            t.code = C_F32;
+            t.fmt = ncx_code_name(C_F32);
+            t.shape = std::move(shp);
+            t.bytes = buf.size();
+            t.fwht = false;
+            t.synth_idx = (int)synth_bufs.size();
+            synth_bufs.push_back(std::move(buf));
+            index[t.name] = (int)tensors.size();
+            tensors.push_back(std::move(t));
+            return;
+        }
         Tensor t;
         t.name = dst_name;
         t.code = r->code;
@@ -620,8 +784,7 @@ bool Pack::open_gguf(std::string& err) {
         t.fwht = false;
         t.synth_idx = -1;
         // GGUF dims are [cols, rows, ...]; ncx Tensor::shape is [rows, cols]
-        if (r->dims.size() >= 2) t.shape = {(int64_t)r->dims[1], (int64_t)r->dims[0]};
-        else if (r->dims.size() == 1) t.shape = {(int64_t)r->dims[0]};
+        t.shape = std::move(shp);
         index[t.name] = (int)tensors.size();
         tensors.push_back(std::move(t));
     };
@@ -639,10 +802,21 @@ bool Pack::open_gguf(std::string& err) {
         tensors.push_back(std::move(t));
     };
     auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
-        if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
+        if (!r) { err = "bad hc_mix tensor for " + dst_name; return false; }
+        float d3[3];
+        if (r->code == C_F32 && r->bytes >= 36) {
+            const float* m = reinterpret_cast<const float*>(map + r->off);
+            d3[0] = m[0]; d3[1] = m[4]; d3[2] = m[8];
+        } else if (r->gtype == 1 && r->bytes >= 18) {
+            const uint8_t* m = map + r->off;
+            d3[0] = fp16_to_f32(rd16(m + 0));
+            d3[1] = fp16_to_f32(rd16(m + 8));
+            d3[2] = fp16_to_f32(rd16(m + 16));
+        } else {
+            err = "bad hc_mix tensor for " + dst_name;
+            return false;
+        }
         std::vector<uint8_t> buf(12);
-        const float* m = reinterpret_cast<const float*>(map + r->off);
-        float d3[3] = {m[0], m[4], m[8]};
         std::memcpy(buf.data(), d3, 12);
         add_synth(dst_name, C_F32, {3}, std::move(buf));
         return true;
