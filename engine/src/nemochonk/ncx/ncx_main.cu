@@ -815,6 +815,10 @@ struct Engine {
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
+    std::vector<uint16_t> pp_h_lat;   // opt-in NCX_PP_CPU_MAX_HITS: reusable host buffers for zero-loss lonely-expert prefill on CPU
+    std::vector<float> pp_h_zf, pp_h_ycpu;
+    int pp_cpu_max_hits = [] { const char* v = std::getenv("NCX_PP_CPU_MAX_HITS"); return v ? std::max(0, std::atoi(v)) : 0; }();
+    size_t cpu_cap = 0;               // max jobs that fit in d_ycpu / d_cpidx per upload chunk
     float* d_ycpu = nullptr;
     float* h_ycpu_m = nullptr;   // sp-moe: mapped pinned CPU-expert output / pair index of decode steps (T <= 6), read by the scatter kernel in place
     float* d_ycpu_m = nullptr;
@@ -2874,6 +2878,7 @@ void Engine::setup_experts() {
 #endif
             d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
             d_cpidx = dalloc<int>(cpu_t * TOPK);
+            cpu_cap = cpu_t * TOPK;
             if (cpu_mapped) {
                 const size_t nm = (size_t)8 * TOPK;
                 if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
@@ -2883,6 +2888,8 @@ void Engine::setup_experts() {
                 }
             }
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
+            if (pp_cpu_max_hits > 0)
+                std::fprintf(stderr, "[ncx] prefill hybrid CPU fallback ON: missing RAM experts with <= %d hit(s) compute on CPU (NCX_PP_CPU_MAX_HITS=%d, 0%% quality loss)\n", pp_cpu_max_hits, pp_cpu_max_hits);
         }
     }
     // Priority order for host RAM tiers: place non-resident experts first (hottest misses that actually stream over PCIe),
@@ -4113,6 +4120,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
+    const bool use_pp_cpu = cpool && !decode_like && pp_cpu_max_hits > 0 && cpu_cap > 0 && !peer;
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
@@ -4125,6 +4133,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_pp_cpu) {
+            if (pp_h_lat.size() < (size_t)T * LAT) pp_h_lat.resize((size_t)T * LAT);
+            CK(cudaMemcpyAsync(pp_h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        }
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
@@ -4194,7 +4206,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     } else {
         for (int e = 0; e < NEXP; ++e) {
             if (by_e[(size_t)e].empty()) continue;
-            if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
+            const int g = base_g + e;
+            if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
+            if (use_pp_cpu && (int)by_e[(size_t)e].size() <= pp_cpu_max_hits && source_home(g) != HOME_PACK) {
+                cpu_list.push_back(e);
+                continue;
+            }
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
             if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
@@ -4263,7 +4280,15 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        const uint16_t* lat_src = use_pp_cpu ? pp_h_lat.data() : h_lat.data();
+        float* zf_dst = use_pp_cpu ? (pp_h_zf.size() < (size_t)T * LAT ? (pp_h_zf.resize((size_t)T * LAT), pp_h_zf.data()) : pp_h_zf.data()) : h_zf.data();
+        for (int i = 0; i < T * LAT; ++i) zf_dst[(size_t)i] = bf2f_host(lat_src[(size_t)i]);
+        size_t total_pp_jobs = 0;
+        if (use_pp_cpu) {
+            for (int e : cpu_list) total_pp_jobs += by_e[(size_t)e].size();
+            if (pp_h_ycpu.size() < total_pp_jobs * LAT) pp_h_ycpu.resize(total_pp_jobs * LAT);
+        }
+        float* y_base = use_pp_cpu ? pp_h_ycpu.data() : ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data());
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
@@ -4283,9 +4308,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
                 j.flags = h_tab_meta[(size_t)g].flags;
-                j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
+                j.z = zf_dst + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
-                j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
+                j.y = y_base + cjobs.size() * LAT;
                 cjobs.push_back(j);
                 cpair.push_back(p);
             }
@@ -4473,7 +4498,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
     if (!cjobs.empty()) {
         cpool->wait();
-        if (cpu_mapped && T <= 8) {
+        if (use_pp_cpu) {
+            for (size_t off = 0; off < cjobs.size(); off += cpu_cap) {
+                const size_t n = std::min(cpu_cap, cjobs.size() - off);
+                CK(cudaMemcpyAsync(d_ycpu, pp_h_ycpu.data() + off * LAT, n * LAT * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_cpidx, cpair.data() + off, n * 4, cudaMemcpyHostToDevice, st));
+                ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)n, xs.y, st);
+            }
+        } else if (cpu_mapped && T <= 8) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
         } else {
