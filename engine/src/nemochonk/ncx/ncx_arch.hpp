@@ -379,7 +379,10 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
     switch (a.cls) {
         case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
+        case ArchClass::AMPERE:
+            if (gib <= 8.5) k.default_tmax = 512;
+            else if (gib <= 12.5) k.default_tmax = 1024;
+            break;
         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;

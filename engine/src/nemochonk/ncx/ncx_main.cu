@@ -2830,15 +2830,18 @@ void Engine::setup_experts() {
             const size_t nb = (size_t)32 << 20;
             if (acfg.cpu_off_link_gbs > 0 && cudaMallocHost(&hp, nb) == cudaSuccess && cudaMalloc(&dp, nb) == cudaSuccess) {
                 double best_gbs = 0.0;
-                for (int rep = 0; rep < 4; ++rep) {
-                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                for (int rep = 0; rep < 6; ++rep) {
+                    cudaMemcpyAsync(dp, hp, nb, cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(dp, hp, nb, cudaMemcpyHostToDevice, st);
+                    cudaStreamSynchronize(st);
                     const double tb = now_s();
-                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
-                    cudaMemcpy(dp, hp, nb, cudaMemcpyHostToDevice);
+                    cudaMemcpyAsync(dp, hp, nb, cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(dp, hp, nb, cudaMemcpyHostToDevice, st);
+                    cudaStreamSynchronize(st);
                     const double cur = (2.0 * (double)nb) / std::max(1e-6, now_s() - tb) / 1e9;
                     if (cur > best_gbs) best_gbs = cur;
                     if (rep >= 1 && best_gbs >= 10.0) break;
-                    if (cur < 10.0 && rep < 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    if (cur < 8.0 && rep < 5) std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 }
                 link_gbs = best_gbs;
                 if (!cpu_explicit) {
