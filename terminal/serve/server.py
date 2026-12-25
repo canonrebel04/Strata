@@ -5547,6 +5547,7 @@ class Service:
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.opencc = None                            # opt-in OpenCC output filter converter (--opencc / config "opencc" / $STRATA_OPENCC / opencc.txt)
+        self.adaptive_decider = None                  # opt-in adaptive temperature + thinking budget decider (config "adaptive_decider" / $STRATA_ADAPTIVE_DECIDER)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
             env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
@@ -9465,6 +9466,14 @@ def make_handler(svc: Service):
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
             otherwise, so a browser keeps every other page away from the API, /settings, /unload and the MCP tools."""
+            adapt = getattr(self, "_adaptive_decision", None)
+            if adapt is not None:
+                if adapt.temperature is not None:
+                    self.send_header("X-Adaptive-Temp", str(adapt.temperature))
+                self.send_header("X-Adaptive-Effort", str(adapt.effort))
+                self.send_header("X-Adaptive-Budget", "unlimited" if adapt.budget_tokens is None else str(adapt.budget_tokens))
+                self.send_header("X-Adaptive-Source", str(adapt.source))
+                self.send_header("X-Adaptive-Ms", str(adapt.elapsed_ms))
             if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
@@ -10092,6 +10101,16 @@ def make_handler(svc: Service):
                                        if path == "/v1/responses" else {"error": model_err})
                             return
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                    decider = getattr(svc, "adaptive_decider", None)
+                    if decider is not None:
+                        try:
+                            dec = decider.apply_strata(req, model_arch=getattr(svc, "model_arch", "") or "")
+                            self._adaptive_decision = dec
+                            print(f"[strata] adaptive: temp={dec.temperature} effort={dec.effort} "
+                                  f"budget={dec.budget_tokens if dec.budget_tokens is not None else 'unlimited'} "
+                                  f"src={dec.source} ({dec.elapsed_ms:.0f} ms)", flush=True)
+                        except Exception as e:
+                            print(f"[strata] adaptive decider failed open: {e}", flush=True)
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -12285,6 +12304,32 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
+    # Opt-in adaptive temperature + thinking-effort decider (config "adaptive_decider" or $STRATA_ADAPTIVE_DECIDER)
+    cfg_adaptive = cfg.get("adaptive_decider")
+    env_adaptive = os.environ.get("STRATA_ADAPTIVE_DECIDER", "").strip()
+    if cfg_adaptive or env_adaptive:
+        try:
+            from serve.adaptive_decider import AdaptiveConfig, AdaptiveDecider
+        except ImportError:
+            from adaptive_decider import AdaptiveConfig, AdaptiveDecider
+        if isinstance(cfg_adaptive, dict):
+            ad_cfg = AdaptiveConfig(
+                url=str(cfg_adaptive.get("url") or env_adaptive or "http://127.0.0.1:8096"),
+                protocol=str(cfg_adaptive.get("protocol") or os.environ.get("STRATA_ADAPTIVE_PROTOCOL", "auto")),
+                model=str(cfg_adaptive.get("model") or os.environ.get("STRATA_ADAPTIVE_MODEL", "")),
+                timeout_s=float(cfg_adaptive.get("timeout_s", 2.0)),
+                override=bool(cfg_adaptive.get("override", os.environ.get("STRATA_ADAPTIVE_OVERRIDE", "").lower() in ("1", "true", "yes"))),
+            )
+        else:
+            ad_url = env_adaptive if env_adaptive else str(cfg_adaptive)
+            ad_cfg = AdaptiveConfig(
+                url=ad_url,
+                protocol=os.environ.get("STRATA_ADAPTIVE_PROTOCOL", "auto"),
+                model=os.environ.get("STRATA_ADAPTIVE_MODEL", ""),
+                override=os.environ.get("STRATA_ADAPTIVE_OVERRIDE", "").lower() in ("1", "true", "yes"),
+            )
+        svc.adaptive_decider = AdaptiveDecider(ad_cfg)
+        print(f"[strata] adaptive decider enabled: url={ad_cfg.url} protocol={ad_cfg.protocol} override={ad_cfg.override}", flush=True)
     # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
     cfg_opencc = cfg.get("opencc")
     opencc_spec = (
