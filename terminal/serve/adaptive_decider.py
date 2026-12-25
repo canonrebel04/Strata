@@ -48,25 +48,25 @@ _SYSTEMONE_QUESTIONS: dict[str, dict[str, Any]] = {
     "temp_bucket": {
         "type": "choice",
         "instructions": "What sampling temperature best fits this user request?",
-        "options": [
-            "deterministic (exact facts, code, JSON, math, tool calls)",
-            "low (technical explanation, debugging, analysis)",
-            "balanced (general assistant conversation, planning)",
-            "creative (writing, brainstorming, storytelling)",
-            "high (wild ideation, poetry, diverse exploration)",
-        ],
+        "criteria": {
+            "deterministic": "exact facts, code, JSON, math, tool calls",
+            "low": "technical explanation, debugging, analysis",
+            "balanced": "general assistant conversation, planning",
+            "creative": "writing, brainstorming, storytelling",
+            "high": "wild ideation, poetry, diverse exploration",
+        },
     },
     "effort": {
         "type": "choice",
         "instructions": "How much internal thinking effort does this user request need?",
-        "options": [
-            "none (greeting, thanks, trivial echo)",
-            "min (very short lookup or simple yes/no)",
-            "low (brief explanation or simple rewrite)",
-            "medium (normal coding, summary, or multi-step task)",
-            "high (hard debugging, architecture, complex reasoning)",
-            "max (deep research, proof, intricate multi-file design)",
-        ],
+        "criteria": {
+            "none": "greeting, thanks, trivial echo",
+            "min": "very short lookup or simple yes/no",
+            "low": "brief explanation or simple rewrite",
+            "medium": "normal coding, summary, or multi-step task",
+            "high": "hard debugging, architecture, complex reasoning",
+            "max": "deep research, proof, intricate multi-file design",
+        },
     },
 }
 
