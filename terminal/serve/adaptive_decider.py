@@ -46,7 +46,7 @@ EFFORT_BUDGET_TOKENS: dict[str, int | None] = {
 
 _SYSTEMONE_QUESTIONS: dict[str, dict[str, Any]] = {
     "temp_bucket": {
-        "question": "What sampling temperature best fits this user request?",
+        "instructions": "What sampling temperature best fits this user request?",
         "options": [
             "deterministic (exact facts, code, JSON, math, tool calls)",
             "low (technical explanation, debugging, analysis)",
@@ -56,7 +56,7 @@ _SYSTEMONE_QUESTIONS: dict[str, dict[str, Any]] = {
         ],
     },
     "effort": {
-        "question": "How much internal thinking effort does this user request need?",
+        "instructions": "How much internal thinking effort does this user request need?",
         "options": [
             "none (greeting, thanks, trivial echo)",
             "min (very short lookup or simple yes/no)",
